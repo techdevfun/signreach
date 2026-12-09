@@ -1,0 +1,47 @@
+# signreach demo - real CLI output
+# (scan exposed -> check gate -> scan safe -> explain rules)
+
+$ signreach scan exposed-repo
+signreach verdict: EXPOSED
+workflows scanned: 1, findings: 5, parse errors: 0
+
+Exposure paths (secret NAMES only, never values):
+  pull_request_target -> .github/workflows/release.yml/sign -> perms[write-all] -> secrets[COSIGN_PRIVATE_KEY, RELEASE_SIGNING_KEY] -> third-party[some-vendor/sign-action@v2] -> signing[sign the artifact]
+
+Findings:
+  [critical] SR001 .github/workflows/release.yml job=sign: untrusted trigger (pull_request_target) checks out the pull request head ref - untrusted code runs with this job's token and secrets
+  [critical] SR002 .github/workflows/release.yml job=sign: untrusted trigger (pull_request_target) can reach secret names: COSIGN_PRIVATE_KEY, RELEASE_SIGNING_KEY
+  [high] SR003 .github/workflows/release.yml job=sign: excess write permissions in a job touching signing: write-all
+  [high] SR004 .github/workflows/release.yml job=sign: third-party action(s) not pinned to a full commit SHA in a job touching signing: some-vendor/sign-action@v2
+  [critical] SR005 .github/workflows/release.yml job=sign: signing step(s) (sign the artifact) share a job with unpinned third-party action(s)
+exit: 1
+
+$ signreach check exposed-repo
+signreach check: EXPOSED (5 finding(s), 1 workflow(s))
+exit: 1
+
+$ signreach scan safe-repo
+signreach verdict: SAFE
+workflows scanned: 1, findings: 0, parse errors: 0
+
+Exposure paths (secret NAMES only, never values):
+  push -> .github/workflows/release.yml/sign -> perms[contents: write, id-token: write] -> secrets[COSIGN_PRIVATE_KEY] -> third-party[none] -> signing[sign the artifact]
+
+$ signreach explain rules
+signreach rules
+
+SR001 critical  untrusted trigger + checkout of the PR head ref
+SR002 critical  untrusted trigger + secrets referenced in the job
+SR003 high      excess write permissions next to secrets/signing
+SR004 high      third-party action not pinned to a full SHA next
+                to secrets/signing
+SR005 critical  signing step sharing a job with an unpinned action
+                or a curl-pipe-to-shell step
+SR006 medium    no permissions block (repository default applies)
+SR007 high      secrets: inherit on a reusable workflow call
+SR008 high      curl/wget piped to a shell next to secrets
+
+Untrusted triggers: pull_request_target, workflow_run,
+issue_comment, issues, discussion, discussion_comment,
+pull_request_review, pull_request_review_comment.
+Secret values are never read or printed - names only.

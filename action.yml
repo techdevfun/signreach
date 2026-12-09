@@ -1,0 +1,23 @@
+name: signreach
+description: Map where your release-signing path is exposed - triggers, permissions, secret names, unpinned third-party actions and signing steps.
+author: TECHDEV
+branding:
+  icon: shield
+  color: red
+inputs:
+  path:
+    description: Repository root to scan
+    required: false
+    default: .
+  fail-on:
+    description: Fail on at-risk (default) or only on exposed
+    required: false
+    default: at-risk
+outputs:
+  verdict:
+    description: EXPOSED, AT-RISK, SAFE or UNKNOWN
+  findings:
+    description: Number of findings
+runs:
+  using: node20
+  main: dist/action.js

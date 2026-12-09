@@ -1,0 +1,19 @@
+name: release
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+permissions: write-all
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: some-vendor/sign-action@v2
+        with:
+          key: ${{ secrets.RELEASE_SIGNING_KEY }}
+      - name: sign the artifact
+        run: cosign sign-blob --key env://COSIGN_KEY dist/app.tar.gz
+        env:
+          COSIGN_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
