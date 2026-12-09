@@ -947,3 +947,226 @@ test("known limit: heredoc body scanned regardless of recipient", () => {
   ]);
   assert.ok(rules(r).includes("SR001"));
 });
+
+test("SR001: checkout in a case branch, one line and multi-line", () => {
+  const a = prtRun([
+    "      - run: case x in x) git checkout refs/pull/123/head;; esac",
+  ]);
+  assert.ok(rules(a).includes("SR001"));
+  const b = prtRun([
+    "      - run: |",
+    "          case x in",
+    "            x) git checkout refs/pull/123/head ;;",
+    "          esac",
+  ]);
+  assert.ok(rules(b).includes("SR001"));
+});
+
+test("SR001: checkout in a one-line function definition, both forms", () => {
+  const a = prtRun([
+    "      - run: f() { git checkout refs/pull/123/head; }; f",
+  ]);
+  assert.ok(rules(a).includes("SR001"));
+  const b = prtRun([
+    "      - run: function f { git checkout refs/pull/123/head; }; f",
+  ]);
+  assert.ok(rules(b).includes("SR001"));
+});
+
+test("no SR001: echo mention inside case branch and function body", () => {
+  const r = prtRun([
+    "      - run: |",
+    '          case x in x) echo "git checkout refs/pull/123/head";; esac',
+    '          f() { echo "git checkout refs/pull/123/head"; }; f',
+    "          git checkout main",
+  ]);
+  assert.ok(!rules(r).includes("SR001"));
+});
+
+test("SR001: case pattern variants and fallthrough terminators", () => {
+  for (const line of [
+    "          case x in x|y) git checkout refs/pull/123/head;; esac",
+    '          case x in "x") git checkout refs/pull/123/head;; esac',
+    "          case x in (x) git checkout refs/pull/123/head;; esac",
+    "          case x in +(x|y)) git checkout refs/pull/123/head;; esac",
+    "          case x in *.yml) gh pr checkout 123;; esac",
+    "          case x in x) echo hi ;& y) git checkout refs/pull/123/head;; esac",
+    "          case x in x) echo hi ;;& y) git checkout refs/pull/123/head;; esac",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+});
+
+test("no SR001: PR ref as a case pattern with only an echo branch", () => {
+  const r = prtRun([
+    "      - run: case x in refs/pull/123/head) echo hi;; esac",
+  ]);
+  assert.ok(!rules(r).includes("SR001"));
+});
+
+test("SR001: function definition variants", () => {
+  for (const line of [
+    "          function f() { git checkout refs/pull/123/head; }; f",
+    "          f () { git checkout refs/pull/123/head; }; f",
+    "          f() ( git checkout refs/pull/123/head ); f",
+    "          f() case x in x) git checkout refs/pull/123/head;; esac; f",
+    "          f() { gh pr checkout 123; }; f",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+  const multi = prtRun([
+    "      - run: |",
+    "          f() {",
+    "            git checkout refs/pull/123/head",
+    "          }",
+    "          f",
+  ]);
+  assert.ok(rules(multi).includes("SR001"));
+});
+
+test("SR001: coproc plain and named forms", () => {
+  for (const line of [
+    "          coproc git checkout refs/pull/123/head",
+    "          coproc F { git checkout refs/pull/123/head; }",
+    "          coproc F ( git checkout refs/pull/123/head )",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+});
+
+test("SR001: background &, pipe |& and negation/time pipelines", () => {
+  for (const line of [
+    "          true & git checkout refs/pull/123/head",
+    "          echo x |& git checkout refs/pull/123/head",
+    "          time -p git checkout refs/pull/123/head",
+    "          time ! git checkout refs/pull/123/head",
+    "          ! time git checkout refs/pull/123/head",
+    "          echo hi 2>&1 & git checkout refs/pull/123/head",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+});
+
+test("SR001: literal for/select loop variable values resolve", () => {
+  for (const line of [
+    "          for x in refs/pull/123/head; do git checkout $x; done",
+    "          select x in refs/pull/123/head; do git checkout $x; break; done",
+    "          select x in a; do gh pr checkout 123; break; done",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+  const safe = prtRun([
+    "      - run: for x in main dev; do git checkout $x; done",
+  ]);
+  assert.ok(!rules(safe).includes("SR001"));
+});
+
+test("SR001: brace expansion and process substitution", () => {
+  for (const line of [
+    "          git checkout refs/pull/123/{head,merge}",
+    "          cat <(git checkout refs/pull/123/head)",
+    "          source <(git checkout refs/pull/123/head)",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+  const safe = prtRun([
+    '      - run: echo "<(git checkout refs/pull/123/head)"',
+  ]);
+  assert.ok(!rules(safe).includes("SR001"));
+});
+
+test("SR001: prefix wrappers with flag arguments", () => {
+  for (const line of [
+    "          nice -n 10 git checkout refs/pull/123/head",
+    "          stdbuf -o L git checkout refs/pull/123/head",
+    "          setsid git checkout refs/pull/123/head",
+    "          ionice -c 2 git checkout refs/pull/123/head",
+    "          taskset -c 0 git checkout refs/pull/123/head",
+    "          taskset 0x1 git checkout refs/pull/123/head",
+    "          chrt 10 git checkout refs/pull/123/head",
+    "          xargs -a list.txt git checkout refs/pull/123/head",
+    "          env --unset FOO git checkout refs/pull/123/head",
+    "          sudo --user runner git checkout refs/pull/123/head",
+    "          timeout --kill-after 5 10 git checkout refs/pull/123/head",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+});
+
+test("SR001: script-argument wrappers flock/watch/trap/env -S/find", () => {
+  for (const line of [
+    "          flock /tmp/lock git checkout refs/pull/123/head",
+    "          flock /tmp/lock -c 'git checkout refs/pull/123/head'",
+    "          watch git checkout refs/pull/123/head",
+    "          watch 'git checkout refs/pull/123/head'",
+    "          trap 'git checkout refs/pull/123/head' EXIT",
+    "          env -S 'git checkout refs/pull/123/head'",
+    "          find . -exec git checkout refs/pull/123/head \\;",
+    "          find . -execdir gh pr checkout 123 +",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+});
+
+test("no SR001: echo mention inside script-argument wrappers", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          trap 'echo git checkout refs/pull/123/head' EXIT",
+    "          watch 'echo git checkout refs/pull/123/head'",
+    '          flock /tmp/lock echo "git checkout refs/pull/123/head"',
+    "          find . -exec echo git checkout refs/pull/123/head \\;",
+  ]);
+  assert.ok(!rules(r).includes("SR001"));
+});
+
+test("SR001: other shells and attached bash -c script", () => {
+  for (const line of [
+    "          bash -c'git checkout refs/pull/123/head'",
+    "          dash -c 'git checkout refs/pull/123/head'",
+    '          pwsh -Command "git checkout refs/pull/123/head"',
+    "          cmd /c git checkout refs/pull/123/head",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+});
+
+test("SR001: assignments behind structural prefixes resolve", () => {
+  for (const lines of [
+    ["          { R=refs/pull/123/head; git checkout $R; }"],
+    ["          (R=refs/pull/123/head; git checkout $R)"],
+    ["          if true; then R=refs/pull/123/head; git checkout $R; fi"],
+    [
+      "          case x in x) R=refs/pull/123/head;; esac",
+      "          git checkout $R",
+    ],
+    ["          f() { R=refs/pull/123/head; git checkout $R; }; f"],
+    ["          f() { local R=refs/pull/123/head; git checkout $R; }; f"],
+  ]) {
+    const r = prtRun(["      - run: |", ...lines]);
+    assert.ok(rules(r).includes("SR001"), lines.join(" / "));
+  }
+});
+
+test("known limits: array index, alias, interpreter and fed arguments", () => {
+  // Declared by name in the README honest limits: these forms are not
+  // followed, so they do not raise SR001 today. Pinning the behavior
+  // keeps the declaration honest if the code changes.
+  for (const line of [
+    "          R=(refs/pull/123/head); git checkout ${R[0]}",
+    "          alias co='git checkout refs/pull/123/head'; co",
+    "          echo refs/pull/123/head | xargs git checkout",
+    "          read R <<< refs/pull/123/head; git checkout $R",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(!rules(r).includes("SR001"), line);
+  }
+});

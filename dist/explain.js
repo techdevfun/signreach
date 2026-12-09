@@ -54,6 +54,13 @@ export function explain(topic) {
             "issue_comment, issues, discussion, discussion_comment,",
             "pull_request_review, pull_request_review_comment.",
             "Secret values are never read or printed - names only.",
+            "",
+            "Shell checkout detection (SR001) is pattern matching over an",
+            "enumerated list of bash constructs (case branches, function",
+            "bodies, coproc, loops, wrappers, nested shells and more - see",
+            "the README honest limits for the full list). It is not a full",
+            "bash parser: constructs outside the list can evade it, so",
+            "SAFE means no listed pattern was found, not proof of safety.",
         ].join("\n");
     }
     if (topic === "verdicts") {

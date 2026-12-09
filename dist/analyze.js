@@ -24,13 +24,13 @@ const ALL_SECRETS_RE = /toJSON\(\s*secrets\s*\)|secrets\.\*|secrets\[\s*['"]\*['
 // (head.sha / head.ref / github.head_ref / workflow_run head), the PR
 // merge commit (refs/pull/<n>/merge, merge_commit_sha), and the
 // refs/pull/<n>/head form, literal or built from an expression.
-const HEAD_REF_RE = /pull_request\.head|head_ref|head\.sha|head\.ref|merge_commit_sha|github\.event\.workflow_run\.head|refs\/pull\/(?:[^/\s'"]+|\$\{\{[^}]*\}\})\/(?:head|merge)\b/i;
+const HEAD_REF_RE = /pull_request\.head|head_ref|head\.sha|head\.ref|merge_commit_sha|github\.event\.workflow_run\.head|refs\/pull\/(?:[^/\s'"]+|\$\{\{[^}]*\}\})\/(?:\{(?=[^}]*,)[^}]*\b(?:head|merge)\b[^}]*\}|(?:head|merge)\b)/i;
 // Checking out the PR head repository (the fork) is the same exposure
 // even when the ref itself looks plain, e.g. repository:
 // ${{ github.event.pull_request.head.repo.full_name }} with ref: main.
 const HEAD_REPO_RE = /pull_request\.head\.repo|head\.repo\b/i;
 // The short refspec form used with git fetch: pull/<n>/head (no refs/).
-const PULL_REFSPEC_RE = /(?:^|[\s'":=+])pull\/(?:[^/\s'":]+|\$\{\{[^}]*\}\})\/(?:head|merge)\b/i;
+const PULL_REFSPEC_RE = /(?:^|[\s'":=+])pull\/(?:[^/\s'":]+|\$\{\{[^}]*\}\})\/(?:\{(?=[^}]*,)[^}]*\b(?:head|merge)\b[^}]*\}|(?:head|merge)\b)/i;
 function envMapOf(v) {
     const out = new Map();
     for (const [k, val] of Object.entries(asRecord(v))) {
@@ -169,25 +169,57 @@ export function joinLineContinuations(run) {
     }
     return out;
 }
-// Strip wrappers that still leave the real command in command position:
-// subshell parens, if/then/do/else/while/until, !, leading redirections,
-// env assignments, sudo/env/command/time/xargs/exec and similar prefixes.
+// Strip wrappers that still leave the real command in command position.
+// This is pattern matching over an enumerated list of bash constructs,
+// not a full bash parser (see the README honest limits for the list and
+// for what is deliberately not followed). Covered here: subshell and
+// brace-group openers, if/then/elif/else/while/until/do, !, case branch
+// patterns (including alternation leftovers, quoted and extglob
+// patterns), function definitions (f() { ...; }, function f { ...; },
+// function f() { ...; }, subshell or case bodies), coproc (plain and
+// named), leading redirections, env assignments, and the prefix
+// wrappers sudo/env/command/time/xargs/exec/nohup/nice/stdbuf/setsid/
+// ionice/taskset/chrt/timeout. Wrappers that take a script as an
+// argument (flock -c, watch, trap, env -S, find -exec) are handled in
+// segmentChecksOutPrCode, so they are not stripped here; env is left
+// intact when keepScriptWrappers is set so env -S stays visible.
 const ASSIGN_TOKEN = String.raw `[A-Za-z_][A-Za-z0-9_]*\+?=(?:[^\s'"]+|"[^"]*"|'[^']*')*`;
-function commandPosition(segment) {
+function commandPosition(segment, keepScriptWrappers = false) {
     let s = segment.trim();
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 16; i++) {
         const before = s;
         s = s.replace(/^[({!]\s*/, "");
+        s = s.replace(/^\)\s*/, "");
         s = s.replace(/^(?:then|do|else|if|elif|while|until)\s+/, "");
+        // Function definitions: the body command follows the header.
+        s = s.replace(/^function\s+[A-Za-z_][A-Za-z0-9_-]*\s*(?:\(\s*\))?\s*/, "");
+        s = s.replace(/^[A-Za-z_][A-Za-z0-9_-]*\s*\(\s*\)\s*/, "");
+        // Case header, then the branch pattern up to its closing paren.
+        // A pattern token carries no unquoted space, so an echo mention
+        // (echo foo) git ...) never matches the pattern strip.
+        s = s.replace(/^case\s+(?:\$\([^)]*\)|"[^"]*"|'[^']*'|[^\s;]+)\s+in\b\s*/, "");
+        s = s.replace(/^[+*?@!]\([^)]*\)\)\s*/, "");
+        s = s.replace(/^(?:"[^"]*"|'[^']*'|[^\s()'"]+)\)\s*/, "");
+        // Coproc: named form only when a brace group or subshell follows,
+        // otherwise the next word is the command itself.
+        s = s.replace(/^coproc\s+[A-Za-z_][A-Za-z0-9_-]*\s+(?=[({])/, "");
+        s = s.replace(/^coproc\s+/, "");
         s = s.replace(/^(?:\d*(?:>>?|<<?<?)|&>>?)\s*\S+\s+/, "");
         s = s.replace(new RegExp(`^${ASSIGN_TOKEN}\\s+`), "");
-        s = s.replace(/^sudo\s+(?:-(?:u|g|h|p|C|T|D|R)\s+\S+\s+|-\S+\s+|--\s+)*/, "");
+        s = s.replace(/^sudo\s+(?:-(?:u|g|h|p|C|T|D|R)\s+\S+\s+|--(?:user|group|host|prompt|chdir|close-from|command-timeout|other-user|role|type)(?:=|\s+)\S+\s+|-\S+\s+|--\s+)*/, "");
         s = s.replace(/^(?:command|time)\s+(?:-\S+\s+|--\s+)*/, "");
-        s = s.replace(/^env\s+(?:-(?:u|C)\s+\S+\s+|-\S+\s+|--\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/, "");
-        s = s.replace(/^xargs\s+(?:-[nPILsE]\s+\S+\s+|-\S+\s+)*/, "");
+        if (!keepScriptWrappers) {
+            s = s.replace(/^env\s+(?:-(?:u|C)\s+\S+\s+|--(?:unset|chdir|block-signal|default-signal|ignore-signal)(?:=|\s+)\S+\s+|-\S+\s+|--\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/, "");
+        }
+        s = s.replace(/^xargs\s+(?:-[adEILnPs]\s+\S+\s+|--(?:arg-file|delimiter|eof|max-args|max-chars|max-lines|max-procs|replace)(?:=|\s+)\S+\s+|-\S+\s+|--\s+)*/, "");
         s = s.replace(/^exec\s+(?:-a\s+\S+\s+|-\S+\s+|--\s+)*/, "");
-        s = s.replace(/^(?:nohup|nice|stdbuf)\s+(?:-\S+\s+|--\s+)*/, "");
-        s = s.replace(/^timeout\s+(?:-(?:k|s)\s+\S+\s+|-\S+\s+|--\s+)*[0-9][0-9.]*[smhd]?\s+/, "");
+        s = s.replace(/^nice\s+(?:-n\s+\S+\s+|--adjustment(?:=|\s+)\S+\s+|-\S+\s+|--\s+)*/, "");
+        s = s.replace(/^stdbuf\s+(?:-[ioe]\s+\S+\s+|--(?:input|output|error)(?:=|\s+)\S+\s+|-\S+\s+|--\s+)*/, "");
+        s = s.replace(/^(?:nohup|setsid)\s+(?:-\S+\s+|--\s+)*/, "");
+        s = s.replace(/^ionice\s+(?:-[cnp]\s+\S+\s+|--(?:class|classdata|pid)(?:=|\s+)\S+\s+|-\S+\s+|--\s+)*/, "");
+        s = s.replace(/^taskset\s+(?:-c\s+\S+\s+|--cpu-list(?:=|\s+)\S+\s+|-\S+\s+|--\s+)*(?:[0-9][0-9a-fx,-]*\s+)?/, "");
+        s = s.replace(/^chrt\s+(?:-\S+\s+|--\s+)*[0-9]+\s+/, "");
+        s = s.replace(/^timeout\s+(?:-(?:k|s)\s+\S+\s+|--(?:kill-after|signal)(?:=|\s+)\S+\s+|-\S+\s+|--\s+)*[0-9][0-9.]*[smhd]?\s+/, "");
         if (s === before)
             break;
     }
@@ -262,10 +294,56 @@ function segmentChecksOutPrCode(segment, env) {
         if (inner && shellChecksOutPrCode(inner, env))
             return true;
     }
-    const cmd = normalizeLeadingWords(commandPosition(resolveEnvShell(cleaned, env)));
+    // Process substitution <(...) / >(...) executes its contents too,
+    // but not inside quotes, so drop double-quoted spans as well here.
+    const noQuoted = noSingle.replace(/"[^"]*"/g, '""');
+    for (const m of noQuoted.matchAll(/[<>]\(([^()]*)\)/g)) {
+        const inner = m[1] ?? "";
+        if (inner && shellChecksOutPrCode(inner, env))
+            return true;
+    }
+    const resolved = resolveEnvShell(cleaned, env);
+    const cmd = normalizeLeadingWords(commandPosition(resolved));
+    // Wrappers that take a script as an argument: check the nested
+    // script. These run on a variant that leaves env/flock/watch/trap/
+    // find/pwsh/cmd intact (other wrappers such as sudo/timeout are
+    // already stripped by then).
+    const kept = normalizeLeadingWords(commandPosition(resolved, true));
+    const scriptArg = kept.match(/^trap\s+(?!-p\b)(?:--\s+|-\w+\s+)*(?:"([^"]*)"|'([^']*)')/) ??
+        kept.match(/^flock\s+(?:\S+\s+)*?(?:-c\s+|--command(?:=|\s+))(?:"([^"]*)"|'([^']*)')/) ??
+        kept.match(/^env\s+(?:\S+\s+)*?(?:-S|--split-string)(?:=|\s*)(?:"([^"]*)"|'([^']*)')/) ??
+        kept.match(/^(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+(?:\s+\S+)?\s+)*?-(?:Command|c)\s+(?:"([^"]*)"|'([^']*)'|(.+))$/i) ??
+        kept.match(/^cmd(?:\.exe)?\s+\/[ck]\s+(?:"([^"]*)"|(.+))$/i);
+    if (scriptArg) {
+        const inner = scriptArg[1] ?? scriptArg[2] ?? scriptArg[3] ?? "";
+        if (inner && shellChecksOutPrCode(inner, env))
+            return true;
+    }
+    // flock <file> <command...> runs the command under a lock.
+    const flockCmd = kept.match(/^flock\s+(?:-\S+\s+|--\s+)*\S+\s+(.+)$/);
+    if (flockCmd &&
+        !/\s-c\s|--command/.test(kept) &&
+        shellChecksOutPrCode(flockCmd[1], env)) {
+        return true;
+    }
+    // watch runs its argument through a shell, quoted or bare.
+    const watchCmd = kept.match(/^watch\s+(?:-n\s+\S+\s+|--interval(?:=|\s+)\S+\s+|-\S+\s+|--\s+)*(?:"([^"]*)"|'([^']*)'|(.+))$/);
+    if (watchCmd) {
+        const inner = watchCmd[1] ?? watchCmd[2] ?? watchCmd[3] ?? "";
+        if (inner && shellChecksOutPrCode(inner, env))
+            return true;
+    }
+    // find -exec / -execdir runs the command after the flag.
+    if (/^find\b/.test(kept)) {
+        for (const m of kept.matchAll(/\s-exec(?:dir)?\s+([^;]+?)(?:\\;|\s\+|$)/g)) {
+            const inner = (m[1] ?? "").replace(/\\$/, "").trim();
+            if (inner && shellChecksOutPrCode(inner, env))
+                return true;
+        }
+    }
     // bash -c "..." / sh -c '...' / bash <<< "..." / eval "..." and the
     // unquoted eval form: check the nested script.
-    const nested = cmd.match(/^(?:bash|sh|zsh)\s+(?:(?:-\w+\s+)*-\w*c\w*\s+(?:-\w+\s+)*|(?:-\w+\s+)*<<<\s*)(?:"([^"]*)"|'([^']*)')/);
+    const nested = cmd.match(/^(?:bash|sh|zsh|dash|ksh|ash)\s+(?:(?:-\w+\s+)*-\w*c\w*\s*(?:-\w+\s+)*|(?:-\w+\s+)*<<<\s*)(?:"([^"]*)"|'([^']*)')/);
     if (nested) {
         const inner = nested[1] ?? nested[2] ?? "";
         if (inner && shellChecksOutPrCode(inner, env))
@@ -291,12 +369,17 @@ function segmentChecksOutPrCode(segment, env) {
 // printf, grep arguments or comments do not. Simple literal shell
 // assignments earlier in the same script (R=refs/pull/123/head) are
 // resolved for later $R uses; values computed at runtime are not.
-// Split a script into command segments on newline/;/&&/||/|, but not
-// on separators inside quotes (bash -c "a; b" stays one segment).
+// Split a script into command segments on newline/;/&&/||/|/|& and on
+// a background & (which also covers the case fallthroughs ;& and
+// ;;&), but not on separators inside quotes (bash -c "a; b" stays one
+// segment), not on redirection forms (&>file, 2>&1, >&2), and not on
+// & inside ${...} or $((...)) expansions.
 function splitShellSegments(run) {
     const out = [];
     let quote = null;
     let cur = "";
+    let braceDepth = 0;
+    let arithDepth = 0;
     for (let i = 0; i < run.length; i++) {
         const ch = run[i];
         const next = run[i + 1] ?? "";
@@ -327,20 +410,46 @@ function splitShellSegments(run) {
             out.push(cur);
             cur = "";
         }
-        else if (ch === "\n" || ch === ";") {
+        else if (ch === "\n" ||
+            (ch === ";" && braceDepth === 0 && arithDepth === 0)) {
             out.push(cur);
             cur = "";
         }
-        else if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+        else if (braceDepth === 0 &&
+            arithDepth === 0 &&
+            ((ch === "&" && next === "&") || (ch === "|" && next === "|"))) {
             out.push(cur);
             cur = "";
             i++;
         }
-        else if (ch === "|") {
+        else if (ch === "|" && braceDepth === 0 && arithDepth === 0) {
+            // Plain pipe, and |& (pipe stderr too) as one separator.
+            out.push(cur);
+            cur = "";
+            if (next === "&")
+                i++;
+        }
+        else if (ch === "&" &&
+            braceDepth === 0 &&
+            arithDepth === 0 &&
+            next !== ">" &&
+            !/[<>]$/.test(cur)) {
+            // Background separator. &>file and 2>&1 / >&2 are redirections,
+            // handled by the next/previous character guards above.
             out.push(cur);
             cur = "";
         }
         else {
+            if (ch === "$" && next === "{")
+                braceDepth++;
+            else if (ch === "}" && braceDepth > 0)
+                braceDepth--;
+            else if (ch === "$" && next === "(" && run[i + 2] === "(") {
+                arithDepth++;
+            }
+            else if (ch === ")" && next === ")" && arithDepth > 0) {
+                arithDepth--;
+            }
             cur += ch;
         }
     }
@@ -409,7 +518,21 @@ export function shellChecksOutPrCode(run, env) {
     for (const segment of segments) {
         if (segmentChecksOutPrCode(segment, local))
             return true;
-        const assigns = parseAssignments(segment, local);
+        // Literal for/select loop values resolve like assignments:
+        // for x in refs/pull/123/head; do git checkout $x; done.
+        const loopVar = stripShellComment(segment)
+            .trim()
+            .match(/^(?:for|select)\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+(.+)$/);
+        if (loopVar) {
+            local.set(loopVar[1], resolveEnvShell(loopVar[2], local));
+        }
+        // Assignments may sit behind a structural prefix in the same
+        // segment ({ R=...; }, then R=..., x) R=..., f() { R=...): retry
+        // after stripping command-position prefixes. A pure assignment
+        // segment parses on the first try, so no assignment is lost to
+        // the prefix stripper.
+        const assigns = parseAssignments(segment, local) ??
+            parseAssignments(commandPosition(stripShellComment(segment).trim()), local);
         if (assigns) {
             for (const a of assigns) {
                 local.set(a.name, a.append ? (local.get(a.name) ?? "") + a.value : a.value);

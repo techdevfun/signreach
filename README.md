@@ -151,30 +151,69 @@ Run it next to zizmor, not instead of it.
   head repository) and shell checkouts in `run:` steps: `gh pr
   checkout`, and `git fetch` / `checkout` / `switch` / `pull` /
   `merge` / `reset` / `cherry-pick` naming a PR head or merge ref
-  (including `pull/<n>/head` refspecs), `head.sha` or
-  `merge_commit_sha`. Backslash-newline line continuations are joined
+  (including `pull/<n>/head` refspecs and brace expansion such as
+  `refs/pull/<n>/{head,merge}`), `head.sha` or `merge_commit_sha`.
+- Shell detection is pattern matching over the constructs listed
+  below. It is NOT a full bash parser and does not claim to cover
+  all of shell: a construct outside this list can evade SR001, so
+  SAFE means "no listed pattern found", not proof that no checkout
+  of PR code exists. Backslash-newline line continuations are joined
   quote-aware before scanning (including a continuation inside an
   assignment value), and tabs, repeated spaces, quoted refs and
   quoted, escaped or absolute-path command names are normalized.
   Only commands in command position count; mentions in
   `echo`/`printf` output, comments, or another tool's arguments do
-  not. Heredoc bodies are scanned as shell lines regardless of the
-  receiving command, so a heredoc that only prints a checkout
-  command can false-positive; a checkout fed to a shell that way is
-  caught. Literal `env:` values at workflow, job and step level are
+  not. Command position is recognized after: the start of the
+  script, a newline, `;`, `&&`, `||`, `|`, `|&`, a background `&`,
+  a `case` branch pattern `)` (alternation, quoted and extglob
+  patterns, and the `;&` / `;;&` fallthroughs), a function
+  definition body (`f() { ...; }`, `function f { ...; }`,
+  `function f() { ...; }`, subshell and `case` bodies), `coproc`
+  (plain and named), `{ ...; }` and `( ... )` groups,
+  `if`/`elif`/`else`/`then`, `while`/`until`/`do`, `for`/`select`
+  loops, `!` negation, `time`, leading redirections, leading
+  `NAME=value` assignments, and the prefix wrappers `sudo`, `env`,
+  `command`, `exec`, `xargs`, `timeout`, `nice`, `nohup`, `stdbuf`,
+  `setsid`, `ionice`, `taskset` and `chrt`. Nested scripts are
+  followed for `bash`/`sh`/`zsh`/`dash`/`ksh`/`ash` `-c` and
+  here-strings, `eval`, `flock` (lock file plus command, and
+  `flock -c`), `watch`, `trap` handlers, `env -S`, `find -exec` /
+  `-execdir`, `pwsh`/`powershell -Command`, `cmd /c`, command
+  substitution `$(...)` and backticks, and process substitution
+  `<(...)` / `>(...)`. Heredoc bodies are scanned as shell lines
+  regardless of the receiving command, so a heredoc that only
+  prints a checkout command can false-positive; a checkout fed to
+  a shell that way is caught. Dead code is not evaluated either: a
+  checkout inside an uncalled function or an unreachable
+  `case`/`if` branch still flags. Both fail towards flagging,
+  never towards SAFE.
+- Literal `env:` values at workflow, job and step level are
   resolved into checkout refs and shell commands (`${{ env.X }}`,
   `$X`, `${X}`), including simple literal shell assignments earlier
-  in the same `run:` script, with step over job over workflow
-  override order. It does not follow `matrix:` or reusable-workflow
-  `inputs:` indirection, env values written at runtime
-  (`$GITHUB_ENV`, command substitution, files), checkout logic in
-  scripts or Makefiles the workflow invokes, other tools (for
-  example `hub`, or `git clone` of a fork), a command name built
-  from a variable or alias, or a checkout command constructed at
-  runtime (for example printed or decoded and piped into a shell).
-  Workflow-level `env:` secrets are
-  inherited per variable: a job that overrides the same variable no
-  longer inherits that secret.
+  in the same `run:` script (also behind `{`, `(`, `then`, `case`
+  pattern and function-definition prefixes) and literal
+  `for`/`select` loop values, with step over job over workflow
+  override order. Workflow-level `env:` secrets are inherited per
+  variable: a job that overrides the same variable no longer
+  inherits that secret.
+- SR001 does not follow, by name: `matrix:` or reusable-workflow
+  `inputs:` indirection; env values written at runtime
+  (`$GITHUB_ENV`, command substitution, files); checkout logic in
+  scripts, Makefiles, composite actions or reusable workflows the
+  workflow invokes; other tools such as `hub`, `git clone` of a
+  fork, `docker run`, `kubectl exec`, `ssh`, GNU `parallel`, or
+  `awk` `system()`; interpreters other than the shells above
+  (`python -c`, `perl -e`, `ruby -e`, `node -e` and friends); a
+  command name built from a variable, alias definition, git alias
+  or `${IFS}` expansion; a checkout command or argument
+  constructed at runtime (printed or decoded and piped into a
+  shell, arguments fed to `xargs` or `find -exec {}` from stdin or
+  files); variables set by `read`/`mapfile`; array assignments and
+  indexing (`${R[0]}`, `${R[@]}`); parameter expansion beyond `$X`
+  and `${X}` (defaults, substring and pattern forms such as
+  `${R:-...}` when the ref itself is not written literally); and
+  handler strings for `bind`, `complete`, `at`, `batch` or
+  `crontab`.
 
 ## Roadmap
 
