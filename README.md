@@ -79,7 +79,7 @@ third-party[some-vendor/sign-action@v2] -> signing[sign the artifact]
 
 | Rule | Severity | What it catches |
 | --- | --- | --- |
-| SR001 | critical | Untrusted trigger + checkout of the PR head ref |
+| SR001 | critical | Untrusted trigger + checkout of PR code (head/merge ref) |
 | SR002 | critical | Untrusted trigger + secrets referenced in the job |
 | SR003 | high | Excess write permissions next to secrets/signing |
 | SR004 | high | Third-party action not pinned to a full SHA next to secrets/signing |
@@ -148,6 +148,17 @@ Run it next to zizmor, not instead of it.
   `all-secrets`). Secret references hidden inside composite actions or
   reusable workflows in other repositories are not seen, because those
   internals are not fetched (see above).
+- Checkout detection (SR001) reads the `ref:` and `repository:` inputs
+  of `actions/checkout` steps. It covers the PR head (`head.sha`,
+  `head.ref`, `github.head_ref`, `workflow_run` head), the PR merge
+  commit (`refs/pull/<n>/merge`, `merge_commit_sha`), the
+  `refs/pull/<n>/head` form (literal or expression-built), and
+  checking out the PR head repository. It does not follow indirection
+  through `env:`, `matrix:`, or reusable-workflow `inputs:`, and it
+  does not analyze shell checkouts inside `run:` steps (for example
+  `git fetch` / `git checkout` of a PR ref, or `gh pr checkout`).
+  Workflow-level `env:` secrets are inherited per variable: a job that
+  overrides the same variable no longer inherits that secret.
 
 ## Roadmap
 

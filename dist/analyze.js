@@ -20,7 +20,15 @@ const CURL_SH_RE = /\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(sh|bash|zsh)\b|\b(sh|b
 const SECRET_RE = /secrets\.([A-Za-z_][A-Za-z0-9_]*)/g;
 const SECRET_BRACKET_RE = /secrets\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]/g;
 const ALL_SECRETS_RE = /toJSON\(\s*secrets\s*\)|secrets\.\*|secrets\[\s*['"]\*['"]\s*\]|secrets\[(?!\s*['"])/i;
-const HEAD_REF_RE = /pull_request\.head|head_ref|head\.sha|head\.ref|github\.event\.workflow_run\.head|refs\/pull\/(?:[^/\s'"]+|\$\{\{[^}]*\}\})\/head\b/;
+// Checkout refs that resolve to pull-request code: the PR head
+// (head.sha / head.ref / github.head_ref / workflow_run head), the PR
+// merge commit (refs/pull/<n>/merge, merge_commit_sha), and the
+// refs/pull/<n>/head form, literal or built from an expression.
+const HEAD_REF_RE = /pull_request\.head|head_ref|head\.sha|head\.ref|merge_commit_sha|github\.event\.workflow_run\.head|refs\/pull\/(?:[^/\s'"]+|\$\{\{[^}]*\}\})\/(?:head|merge)\b/i;
+// Checking out the PR head repository (the fork) is the same exposure
+// even when the ref itself looks plain, e.g. repository:
+// ${{ github.event.pull_request.head.repo.full_name }} with ref: main.
+const HEAD_REPO_RE = /pull_request\.head\.repo|head\.repo\b/i;
 export function secretNamesIn(text) {
     const names = new Set();
     for (const m of text.matchAll(SECRET_RE)) {
@@ -88,15 +96,21 @@ function collectStrings(v, out) {
             collectStrings(val, out);
     }
 }
-function analyzeJob(name, job, workflowEnvSecretNames) {
+function analyzeJob(name, job, workflowEnvSecrets) {
     const steps = asArray(job["steps"]).map((s) => asRecord(s));
     const allStrings = [];
     collectStrings(job, allStrings);
+    // Workflow-level env is inherited per variable; a job-level env entry
+    // with the same name overrides it, so that variable's workflow secret
+    // no longer reaches this job.
+    const jobEnvKeys = new Set(Object.keys(asRecord(job["env"])));
+    const inherited = [];
+    for (const [varName, names] of workflowEnvSecrets) {
+        if (!jobEnvKeys.has(varName))
+            inherited.push(...names);
+    }
     const secretNames = [
-        ...new Set([
-            ...secretNamesIn(allStrings.join("\n")),
-            ...workflowEnvSecretNames,
-        ]),
+        ...new Set([...secretNamesIn(allStrings.join("\n")), ...inherited]),
     ].sort();
     const usesList = [];
     const runTexts = [];
@@ -116,8 +130,10 @@ function analyzeJob(name, job, workflowEnvSecretNames) {
         if (uses && uses.startsWith("actions/checkout")) {
             const withRec = asRecord(step["with"]);
             const ref = asString(withRec["ref"]) ?? "";
-            if (HEAD_REF_RE.test(ref))
+            const repository = asString(withRec["repository"]) ?? "";
+            if (HEAD_REF_RE.test(ref) || HEAD_REPO_RE.test(repository)) {
                 checkoutHead = true;
+            }
         }
     }
     const jobUses = asString(job["uses"]);
@@ -141,11 +157,16 @@ export function analyzeWorkflow(fileLabel, doc, config) {
     const untrusted = triggers.filter((t) => UNTRUSTED_TRIGGERS.has(t));
     const topPerms = permissionsOf(doc["permissions"]);
     // Workflow-level env is inherited by every job, so any secret named
-    // there is reachable from each job even if the job never mentions it.
-    const workflowEnvStrings = [];
-    if (doc["env"] !== undefined)
-        collectStrings(doc["env"], workflowEnvStrings);
-    const workflowEnvSecretNames = secretNamesIn(workflowEnvStrings.join("\n"));
+    // there is reachable from each job even if the job never mentions it,
+    // unless the job overrides that same variable (see analyzeJob).
+    const workflowEnvSecrets = new Map();
+    for (const [varName, value] of Object.entries(asRecord(doc["env"]))) {
+        const strings = [];
+        collectStrings(value, strings);
+        const names = secretNamesIn(strings.join("\n"));
+        if (names.length > 0)
+            workflowEnvSecrets.set(varName, names);
+    }
     const jobs = asRecord(doc["jobs"]);
     const add = (rule, severity, job, message) => {
         if (!config.ignoreRules.includes(rule)) {
@@ -154,7 +175,7 @@ export function analyzeWorkflow(fileLabel, doc, config) {
     };
     for (const [jobName, jobValue] of Object.entries(jobs)) {
         const job = asRecord(jobValue);
-        const info = analyzeJob(jobName, job, workflowEnvSecretNames);
+        const info = analyzeJob(jobName, job, workflowEnvSecrets);
         const jobPerms = permissionsOf(job["permissions"]);
         const effectivePerms = jobPerms ?? topPerms;
         const touchesSecrets = info.secretNames.length > 0 || info.secretsInherit;
@@ -163,7 +184,7 @@ export function analyzeWorkflow(fileLabel, doc, config) {
         const unpinned = thirdParty.filter((u) => !isPinnedSha(u) && !config.allowUnpinned.some((a) => u.startsWith(a)));
         const curlSh = info.runTexts.some((r) => CURL_SH_RE.test(r));
         if (untrusted.length > 0 && info.checkoutHead) {
-            add("SR001", "critical", jobName, `untrusted trigger (${untrusted.join(", ")}) checks out the pull request head ref - untrusted code runs with this job's token and secrets`);
+            add("SR001", "critical", jobName, `untrusted trigger (${untrusted.join(", ")}) checks out pull request code (head or merge ref) - untrusted code runs with this job's token and secrets`);
         }
         if (untrusted.length > 0 && touchesSecrets) {
             add("SR002", "critical", jobName, `untrusted trigger (${untrusted.join(", ")}) can reach secret names: ${info.secretNames.join(", ") || "(inherited)"}`);

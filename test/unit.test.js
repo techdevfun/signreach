@@ -377,6 +377,119 @@ test("SR001: checkout literal refs/pull/123/head", () => {
   assert.ok(rules(r).includes("SR001"));
 });
 
+test("SR001: checkout literal refs/pull/123/merge", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "        with: {ref: refs/pull/123/merge}",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: checkout refs/pull/<n>/merge from expression", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "        with:",
+      "          ref: refs/pull/${{ github.event.pull_request.number }}/merge",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: checkout merge_commit_sha under pull_request_target", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "        with:",
+      "          ref: ${{ github.event.pull_request.merge_commit_sha }}",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: checkout PR head repository with plain ref", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "        with:",
+      "          repository: ${{ github.event.pull_request.head.repo.full_name }}",
+      "          ref: main",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: checkout github.head_ref under pull_request_target", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "        with: {ref: '${{ github.head_ref }}'}",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR002: job env override drops inherited workflow secret", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "env: {KEY: '${{ secrets.SIGNING_KEY }}'}",
+      "jobs:",
+      "  a:",
+      "    env: {KEY: plain-value}",
+      "    steps:",
+      "      - run: echo hi",
+    ].join("\n"),
+  );
+  assert.ok(!rules(r).includes("SR002"));
+});
+
+test("SR002: overriding one workflow env var keeps the other", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "env: {KEY: '${{ secrets.SIGNING_KEY }}', OTHER: '${{ secrets.OTHER_KEY }}'}",
+      "jobs:",
+      "  a:",
+      "    env: {KEY: plain-value}",
+      "    steps:",
+      "      - run: echo hi",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR002"));
+  assert.match(r.paths[0].path, /OTHER_KEY/);
+  assert.doesNotMatch(r.paths[0].path, /SIGNING_KEY/);
+});
+
 test("exposure path: job-level reusable uses in third-party", () => {
   const r = wf(
     "on: push\npermissions: {contents: read}\njobs:\n  a:\n    uses: octo-org/reusable/.github/workflows/r.yml@v1\n    secrets: inherit\n",

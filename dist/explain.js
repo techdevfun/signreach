@@ -38,7 +38,7 @@ export function explain(topic) {
         return [
             "signreach rules",
             "",
-            "SR001 critical  untrusted trigger + checkout of the PR head ref",
+            "SR001 critical  untrusted trigger + checkout of PR code (head/merge ref)",
             "SR002 critical  untrusted trigger + secrets referenced in the job",
             "SR003 high      excess write permissions next to secrets/signing",
             "SR004 high      third-party action not pinned to a full SHA next",
