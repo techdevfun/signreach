@@ -20,6 +20,11 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
+      - name: committed dist matches a fresh build
+        run: |
+          cp -r dist /tmp/dist-committed
+          npm run build
+          diff -r /tmp/dist-committed dist
       - run: npm run build
       - run: npm run lint
         name: lint (eslint + prettier)

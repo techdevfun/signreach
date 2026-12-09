@@ -18,7 +18,9 @@ export const UNTRUSTED_TRIGGERS = new Set([
 const SIGNING_RE = /\b(cosign|gpg|sigstore|notary|in-toto|slsa|provenance|attest|signing|sign-blob|sign-file|rpmsign|debsign|jarsigner|codesign)\b/i;
 const CURL_SH_RE = /\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(sh|bash|zsh)\b|\b(sh|bash)\s+<\(\s*(curl|wget)\b/;
 const SECRET_RE = /secrets\.([A-Za-z_][A-Za-z0-9_]*)/g;
-const HEAD_REF_RE = /pull_request\.head|head_ref|head\.sha|head\.ref|github\.event\.workflow_run\.head/;
+const SECRET_BRACKET_RE = /secrets\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]/g;
+const ALL_SECRETS_RE = /toJSON\(\s*secrets\s*\)|secrets\.\*|secrets\[\s*['"]\*['"]\s*\]|secrets\[(?!\s*['"])/i;
+const HEAD_REF_RE = /pull_request\.head|head_ref|head\.sha|head\.ref|github\.event\.workflow_run\.head|refs\/pull\/(?:[^/\s'"]+|\$\{\{[^}]*\}\})\/head\b/;
 export function secretNamesIn(text) {
     const names = new Set();
     for (const m of text.matchAll(SECRET_RE)) {
@@ -26,6 +28,15 @@ export function secretNamesIn(text) {
         if (name !== "GITHUB_TOKEN")
             names.add(name);
     }
+    for (const m of text.matchAll(SECRET_BRACKET_RE)) {
+        const name = m[1];
+        if (name !== "GITHUB_TOKEN")
+            names.add(name);
+    }
+    // toJSON(secrets), a wildcard, or a dynamic (unquoted) index can reach
+    // every secret, so report it as one clearly named all-secrets entry.
+    if (ALL_SECRETS_RE.test(text))
+        names.add("all-secrets");
     return [...names].sort();
 }
 export function isPinnedSha(uses) {
@@ -77,11 +88,16 @@ function collectStrings(v, out) {
             collectStrings(val, out);
     }
 }
-function analyzeJob(name, job) {
+function analyzeJob(name, job, workflowEnvSecretNames) {
     const steps = asArray(job["steps"]).map((s) => asRecord(s));
     const allStrings = [];
     collectStrings(job, allStrings);
-    const secretNames = secretNamesIn(allStrings.join("\n"));
+    const secretNames = [
+        ...new Set([
+            ...secretNamesIn(allStrings.join("\n")),
+            ...workflowEnvSecretNames,
+        ]),
+    ].sort();
     const usesList = [];
     const runTexts = [];
     const signingSteps = [];
@@ -124,6 +140,12 @@ export function analyzeWorkflow(fileLabel, doc, config) {
     const triggers = triggersOf(doc);
     const untrusted = triggers.filter((t) => UNTRUSTED_TRIGGERS.has(t));
     const topPerms = permissionsOf(doc["permissions"]);
+    // Workflow-level env is inherited by every job, so any secret named
+    // there is reachable from each job even if the job never mentions it.
+    const workflowEnvStrings = [];
+    if (doc["env"] !== undefined)
+        collectStrings(doc["env"], workflowEnvStrings);
+    const workflowEnvSecretNames = secretNamesIn(workflowEnvStrings.join("\n"));
     const jobs = asRecord(doc["jobs"]);
     const add = (rule, severity, job, message) => {
         if (!config.ignoreRules.includes(rule)) {
@@ -132,7 +154,7 @@ export function analyzeWorkflow(fileLabel, doc, config) {
     };
     for (const [jobName, jobValue] of Object.entries(jobs)) {
         const job = asRecord(jobValue);
-        const info = analyzeJob(jobName, job);
+        const info = analyzeJob(jobName, job, workflowEnvSecretNames);
         const jobPerms = permissionsOf(job["permissions"]);
         const effectivePerms = jobPerms ?? topPerms;
         const touchesSecrets = info.secretNames.length > 0 || info.secretsInherit;
@@ -171,12 +193,17 @@ export function analyzeWorkflow(fileLabel, doc, config) {
                 info.secretNames.join(", "));
         }
         if (touchesSecrets || touchesSigning || untrusted.length > 0) {
+            const pathThirdParty = info.reusableUses &&
+                isThirdParty(info.reusableUses) &&
+                !thirdParty.includes(info.reusableUses)
+                ? [...thirdParty, info.reusableUses]
+                : thirdParty;
             const path = [
                 triggers.join("+") || "(no trigger)",
                 `${fileLabel}/${jobName}`,
                 `perms[${(effectivePerms ?? ["(default)"]).join(", ")}]`,
                 `secrets[${info.secretNames.join(", ") || "none named"}]`,
-                `third-party[${thirdParty.join(", ") || "none"}]`,
+                `third-party[${pathThirdParty.join(", ") || "none"}]`,
                 `signing[${info.signingSteps.join(", ") || "none"}]`,
             ].join(" -> ");
             paths.push({
@@ -185,7 +212,7 @@ export function analyzeWorkflow(fileLabel, doc, config) {
                 triggers,
                 permissions: effectivePerms ?? ["(default)"],
                 secretNames: info.secretNames,
-                thirdPartyActions: thirdParty,
+                thirdPartyActions: pathThirdParty,
                 signingSteps: info.signingSteps,
                 path,
             });
@@ -228,7 +255,8 @@ export function loadConfig(root) {
                 : [],
         };
     }
-    catch {
+    catch (err) {
+        console.error(`signreach: warning: could not parse ${file} (${err instanceof Error ? err.message : String(err)}); using default config`);
         return { ...DEFAULT_CONFIG };
     }
 }

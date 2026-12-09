@@ -142,13 +142,19 @@ Run it next to zizmor, not instead of it.
 - Signing detection is name/pattern based (cosign, gpg, sigstore,
   attest, provenance and friends). A custom signing script with an
   unusual name can be missed; the secret-reachability rules still apply.
+- Secret detection covers `secrets.NAME`, `secrets['NAME']` and
+  `secrets["NAME"]`, workflow-level `env:` inherited by jobs, and
+  whole-context forms such as `toJSON(secrets)` (reported as
+  `all-secrets`). Secret references hidden inside composite actions or
+  reusable workflows in other repositories are not seen, because those
+  internals are not fetched (see above).
 
 ## Roadmap
 
 - SARIF output for code scanning.
 - Composite-action and local reusable-workflow traversal.
 - Anchor/alias support in the YAML subset parser.
-- npm publish and a versioned Marketplace listing after field feedback.
+- npm publish and a Marketplace listing after field feedback.
 
 ## License
 

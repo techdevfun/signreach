@@ -65,8 +65,11 @@ const SIGNING_RE =
 const CURL_SH_RE =
   /\b(curl|wget)\b[^\n|]*\|\s*(sudo\s+)?(sh|bash|zsh)\b|\b(sh|bash)\s+<\(\s*(curl|wget)\b/;
 const SECRET_RE = /secrets\.([A-Za-z_][A-Za-z0-9_]*)/g;
+const SECRET_BRACKET_RE = /secrets\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]/g;
+const ALL_SECRETS_RE =
+  /toJSON\(\s*secrets\s*\)|secrets\.\*|secrets\[\s*['"]\*['"]\s*\]|secrets\[(?!\s*['"])/i;
 const HEAD_REF_RE =
-  /pull_request\.head|head_ref|head\.sha|head\.ref|github\.event\.workflow_run\.head/;
+  /pull_request\.head|head_ref|head\.sha|head\.ref|github\.event\.workflow_run\.head|refs\/pull\/(?:[^/\s'"]+|\$\{\{[^}]*\}\})\/head\b/;
 
 export function secretNamesIn(text: string): string[] {
   const names = new Set<string>();
@@ -74,6 +77,13 @@ export function secretNamesIn(text: string): string[] {
     const name = m[1] as string;
     if (name !== "GITHUB_TOKEN") names.add(name);
   }
+  for (const m of text.matchAll(SECRET_BRACKET_RE)) {
+    const name = m[1] as string;
+    if (name !== "GITHUB_TOKEN") names.add(name);
+  }
+  // toJSON(secrets), a wildcard, or a dynamic (unquoted) index can reach
+  // every secret, so report it as one clearly named all-secrets entry.
+  if (ALL_SECRETS_RE.test(text)) names.add("all-secrets");
   return [...names].sort();
 }
 
@@ -136,11 +146,20 @@ interface JobInfo {
   reusableUses: string | null;
 }
 
-function analyzeJob(name: string, job: { [key: string]: YamlValue }): JobInfo {
+function analyzeJob(
+  name: string,
+  job: { [key: string]: YamlValue },
+  workflowEnvSecretNames: string[],
+): JobInfo {
   const steps = asArray(job["steps"]).map((s) => asRecord(s));
   const allStrings: string[] = [];
   collectStrings(job, allStrings);
-  const secretNames = secretNamesIn(allStrings.join("\n"));
+  const secretNames = [
+    ...new Set([
+      ...secretNamesIn(allStrings.join("\n")),
+      ...workflowEnvSecretNames,
+    ]),
+  ].sort();
   const usesList: string[] = [];
   const runTexts: string[] = [];
   const signingSteps: string[] = [];
@@ -184,6 +203,11 @@ export function analyzeWorkflow(
   const triggers = triggersOf(doc);
   const untrusted = triggers.filter((t) => UNTRUSTED_TRIGGERS.has(t));
   const topPerms = permissionsOf(doc["permissions"]);
+  // Workflow-level env is inherited by every job, so any secret named
+  // there is reachable from each job even if the job never mentions it.
+  const workflowEnvStrings: string[] = [];
+  if (doc["env"] !== undefined) collectStrings(doc["env"], workflowEnvStrings);
+  const workflowEnvSecretNames = secretNamesIn(workflowEnvStrings.join("\n"));
   const jobs = asRecord(doc["jobs"]);
   const add = (
     rule: string,
@@ -198,7 +222,7 @@ export function analyzeWorkflow(
 
   for (const [jobName, jobValue] of Object.entries(jobs)) {
     const job = asRecord(jobValue);
-    const info = analyzeJob(jobName, job);
+    const info = analyzeJob(jobName, job, workflowEnvSecretNames);
     const jobPerms = permissionsOf(job["permissions"]);
     const effectivePerms = jobPerms ?? topPerms;
     const touchesSecrets = info.secretNames.length > 0 || info.secretsInherit;
@@ -285,12 +309,18 @@ export function analyzeWorkflow(
     }
 
     if (touchesSecrets || touchesSigning || untrusted.length > 0) {
+      const pathThirdParty =
+        info.reusableUses &&
+        isThirdParty(info.reusableUses) &&
+        !thirdParty.includes(info.reusableUses)
+          ? [...thirdParty, info.reusableUses]
+          : thirdParty;
       const path = [
         triggers.join("+") || "(no trigger)",
         `${fileLabel}/${jobName}`,
         `perms[${(effectivePerms ?? ["(default)"]).join(", ")}]`,
         `secrets[${info.secretNames.join(", ") || "none named"}]`,
-        `third-party[${thirdParty.join(", ") || "none"}]`,
+        `third-party[${pathThirdParty.join(", ") || "none"}]`,
         `signing[${info.signingSteps.join(", ") || "none"}]`,
       ].join(" -> ");
       paths.push({
@@ -299,7 +329,7 @@ export function analyzeWorkflow(
         triggers,
         permissions: effectivePerms ?? ["(default)"],
         secretNames: info.secretNames,
-        thirdPartyActions: thirdParty,
+        thirdPartyActions: pathThirdParty,
         signingSteps: info.signingSteps,
         path,
       });
@@ -346,7 +376,10 @@ export function loadConfig(root: string): SignreachConfig {
           )
         : [],
     };
-  } catch {
+  } catch (err) {
+    console.error(
+      `signreach: warning: could not parse ${file} (${err instanceof Error ? err.message : String(err)}); using default config`,
+    );
     return { ...DEFAULT_CONFIG };
   }
 }

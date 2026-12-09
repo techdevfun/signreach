@@ -285,3 +285,130 @@ test("explain incident separates researcher claim and vendor statement", () => {
 test("explain unknown topic returns null", () => {
   assert.equal(explain("nope"), null);
 });
+
+test("secretNamesIn: bracket syntax, single and double quotes", () => {
+  assert.deepEqual(
+    secretNamesIn("${{ secrets['SIGNING_KEY'] }} ${{ secrets[\"OTHER\"] }}"),
+    ["OTHER", "SIGNING_KEY"],
+  );
+  assert.deepEqual(secretNamesIn("${{ secrets['GITHUB_TOKEN'] }}"), []);
+});
+
+test("secretNamesIn: toJSON(secrets) is all-secrets", () => {
+  assert.deepEqual(secretNamesIn("${{ toJSON(secrets) }}"), ["all-secrets"]);
+});
+
+test("SR002: bracket secret under pull_request_target", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - run: echo hi",
+      "        env: {K: \"${{ secrets['SIGNING_KEY'] }}\"}",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR002"));
+  assert.match(r.paths[0].path, /SIGNING_KEY/);
+});
+
+test("SR002: toJSON(secrets) under pull_request_target", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - run: echo hi",
+      "        env: {ALL: '${{ toJSON(secrets) }}'}",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR002"));
+  assert.match(r.paths[0].path, /all-secrets/);
+});
+
+test("SR002: workflow-level env secret inherited by job", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "env: {KEY: '${{ secrets.SIGNING_KEY }}'}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - run: echo hi",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR002"));
+  assert.match(r.paths[0].path, /SIGNING_KEY/);
+});
+
+test("SR001: checkout refs/pull/<n>/head under pull_request_target", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "        with:",
+      "          ref: refs/pull/${{ github.event.pull_request.number }}/head",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: checkout literal refs/pull/123/head", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "        with: {ref: refs/pull/123/head}",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("exposure path: job-level reusable uses in third-party", () => {
+  const r = wf(
+    "on: push\npermissions: {contents: read}\njobs:\n  a:\n    uses: octo-org/reusable/.github/workflows/r.yml@v1\n    secrets: inherit\n",
+  );
+  assert.equal(r.paths.length, 1);
+  assert.match(
+    r.paths[0].path,
+    /third-party\[octo-org\/reusable\/\.github\/workflows\/r\.yml@v1\]/,
+  );
+  assert.deepEqual(r.paths[0].thirdPartyActions, [
+    "octo-org/reusable/.github/workflows/r.yml@v1",
+  ]);
+});
+
+test("loadConfig warns on stderr when JSON is broken", async () => {
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { loadConfig } = await import("../dist/analyze.js");
+  const dir = mkdtempSync(join(tmpdir(), "signreach-cfg-"));
+  writeFileSync(join(dir, "signreach.json"), "{not json");
+  const seen = [];
+  const orig = console.error;
+  console.error = (msg) => seen.push(String(msg));
+  try {
+    assert.deepEqual(loadConfig(dir), {
+      ignoreRules: [],
+      allowUnpinned: [],
+    });
+  } finally {
+    console.error = orig;
+  }
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /warning: could not parse .*signreach\.json/);
+});
