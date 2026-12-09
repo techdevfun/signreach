@@ -525,3 +525,246 @@ test("loadConfig warns on stderr when JSON is broken", async () => {
   assert.equal(seen.length, 1);
   assert.match(seen[0], /warning: could not parse .*signreach\.json/);
 });
+
+const prtRun = (runLines, extra = []) =>
+  wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      ...extra,
+      "jobs:",
+      "  a:",
+      "    steps:",
+      ...runLines,
+    ].join("\n"),
+  );
+
+test("SR001: shell gh pr checkout under pull_request_target", () => {
+  const r = prtRun(["      - run: gh pr checkout 123"]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell gh pr checkout with expression argument", () => {
+  const r = prtRun([
+    "      - run: gh pr checkout ${{ github.event.pull_request.number }}",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell git fetch refs/pull/<n>/head", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          git fetch origin refs/pull/123/head",
+    "          git checkout FETCH_HEAD",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell git fetch pull/<n>/merge refspec", () => {
+  const r = prtRun(["      - run: git fetch origin pull/123/merge:pr"]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell git checkout refs/pull/<n>/merge expression", () => {
+  const r = prtRun([
+    "      - run: git checkout refs/pull/${{ github.event.pull_request.number }}/merge",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell git checkout head.sha expression", () => {
+  const r = prtRun([
+    "      - run: git checkout ${{ github.event.pull_request.head.sha }}",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell git checkout merge_commit_sha expression", () => {
+  const r = prtRun([
+    "      - run: git checkout ${{ github.event.pull_request.merge_commit_sha }}",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell git -C dir fetch PR ref, chained command", () => {
+  const r = prtRun([
+    "      - run: git -C repo fetch origin refs/pull/9/head && git -C repo checkout FETCH_HEAD",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell checkout inside bash -c and command substitution", () => {
+  const a = prtRun(['      - run: bash -c "gh pr checkout 123; make"']);
+  assert.ok(rules(a).includes("SR001"));
+  const b = prtRun(["      - run: echo $(gh pr checkout 123)"]);
+  assert.ok(rules(b).includes("SR001"));
+});
+
+test("no SR001: shell mentions in echo, comment and grep arguments", () => {
+  const r = prtRun([
+    "      - run: |",
+    '          echo "gh pr checkout 123"',
+    "          # gh pr checkout 123",
+    '          grep -r "gh pr checkout" . || true',
+    "          git checkout main # not refs/pull/123/head",
+  ]);
+  assert.ok(!rules(r).includes("SR001"));
+});
+
+test("no SR001: plain shell checkout and gh pr view", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          git fetch origin main",
+    "          git checkout main",
+    "          gh pr view 123",
+  ]);
+  assert.ok(!rules(r).includes("SR001"));
+});
+
+test("no SR001: shell PR checkout under a trusted trigger", () => {
+  const r = wf(
+    [
+      "on: push",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    steps:",
+      "      - run: gh pr checkout 123",
+    ].join("\n"),
+  );
+  assert.ok(!rules(r).includes("SR001"));
+});
+
+test("SR001: checkout ref via workflow env indirection", () => {
+  const r = prtRun(
+    [
+      "      - uses: actions/checkout@v4",
+      "        with: {ref: '${{ env.R }}'}",
+    ],
+    ["env: {R: refs/pull/123/merge}"],
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: checkout ref via job env indirection", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    env: {R: refs/pull/123/head}",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "        with: {ref: '${{ env.R }}'}",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: checkout ref via step env indirection", () => {
+  const r = prtRun([
+    "      - uses: actions/checkout@v4",
+    "        env: {R: refs/pull/123/head}",
+    "        with: {ref: '${{ env.R }}'}",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("no SR001: job env override replaces dangerous workflow env ref", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "env: {R: refs/pull/123/head}",
+      "jobs:",
+      "  a:",
+      "    env: {R: main}",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "        with: {ref: '${{ env.R }}'}",
+    ].join("\n"),
+  );
+  assert.ok(!rules(r).includes("SR001"));
+});
+
+test("SR001: env value is a head.sha expression, ref uses env", () => {
+  const r = prtRun(
+    [
+      "      - uses: actions/checkout@v4",
+      "        with: {ref: '${{ env.R }}'}",
+    ],
+    ["env: {R: '${{ github.event.pull_request.head.sha }}'}"],
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: env number embedded in a refs/pull ref", () => {
+  const r = prtRun(
+    [
+      "      - uses: actions/checkout@v4",
+      "        with: {ref: 'refs/pull/${{ env.N }}/head'}",
+    ],
+    ["env: {N: 123}"],
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: checkout repository via env indirection to head repo", () => {
+  const r = prtRun(
+    [
+      "      - uses: actions/checkout@v4",
+      "        with: {repository: '${{ env.REPO }}', ref: main}",
+    ],
+    ["env: {REPO: '${{ github.event.pull_request.head.repo.full_name }}'}"],
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell $R resolves from job env", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    env: {R: refs/pull/123/head}",
+      "    steps:",
+      "      - run: git fetch origin $R",
+    ].join("\n"),
+  );
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell ${R} resolves from step env", () => {
+  const r = prtRun([
+    "      - run: git checkout ${R}",
+    "        env: {R: refs/pull/123/merge}",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: shell assignment then $R checkout in same script", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          R=refs/pull/123/merge",
+    "          git checkout $R",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("known limit: matrix indirection for checkout ref not resolved", () => {
+  const r = wf(
+    [
+      "on: pull_request_target",
+      "permissions: {contents: read}",
+      "jobs:",
+      "  a:",
+      "    strategy: {matrix: {r: [refs/pull/123/merge]}}",
+      "    steps:",
+      "      - uses: actions/checkout@v4",
+      "        with: {ref: '${{ matrix.r }}'}",
+    ].join("\n"),
+  );
+  assert.ok(!rules(r).includes("SR001"));
+});

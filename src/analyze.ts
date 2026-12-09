@@ -78,6 +78,206 @@ const HEAD_REF_RE =
 // even when the ref itself looks plain, e.g. repository:
 // ${{ github.event.pull_request.head.repo.full_name }} with ref: main.
 const HEAD_REPO_RE = /pull_request\.head\.repo|head\.repo\b/i;
+// The short refspec form used with git fetch: pull/<n>/head (no refs/).
+const PULL_REFSPEC_RE =
+  /(?:^|[\s'":=+])pull\/(?:[^/\s'":]+|\$\{\{[^}]*\}\})\/(?:head|merge)\b/i;
+
+type EnvMap = Map<string, string>;
+
+function envMapOf(v: YamlValue | undefined): EnvMap {
+  const out: EnvMap = new Map();
+  for (const [k, val] of Object.entries(asRecord(v))) {
+    if (
+      typeof val === "string" ||
+      typeof val === "number" ||
+      typeof val === "boolean"
+    ) {
+      out.set(k, String(val));
+    }
+  }
+  return out;
+}
+
+function mergeEnv(base: EnvMap, over: EnvMap): EnvMap {
+  const out = new Map(base);
+  for (const [k, v] of over) out.set(k, v);
+  return out;
+}
+
+// Substitute literal env values into ${{ env.X }} / ${{ env['X'] }}
+// expressions and $X / ${X} shell variables. Unknown names are left
+// untouched, so matrix:/inputs:/computed indirection stays unresolved
+// (declared in the README honest limits). Expression substitution is
+// iterated so a literal env value referencing another literal env var
+// resolves too; shell variables expand in one pass, like the shell.
+export function resolveEnv(text: string, env: EnvMap): string {
+  let out = text;
+  for (let i = 0; i < 4; i++) {
+    const next = out
+      .replace(
+        /\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g,
+        (m, name: string) => env.get(name) ?? m,
+      )
+      .replace(
+        /\$\{\{\s*env\[\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\]\s*\}\}/g,
+        (m, name: string) => env.get(name) ?? m,
+      );
+    if (next === out) break;
+    out = next;
+  }
+  return out.replace(
+    /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g,
+    (m, braced: string | undefined, plain: string | undefined) => {
+      const name = braced ?? plain ?? "";
+      return env.get(name) ?? m;
+    },
+  );
+}
+
+// Shell variant: $X inside single quotes does not expand in the shell,
+// so leave single-quoted spans untouched.
+function resolveEnvShell(text: string, env: EnvMap): string {
+  return text
+    .split(/('[^']*')/g)
+    .map((part) =>
+      part.startsWith("'") && part.endsWith("'") && part.length > 1
+        ? part
+        : resolveEnv(part, env),
+    )
+    .join("");
+}
+
+function isPrCodeRef(text: string): boolean {
+  return HEAD_REF_RE.test(text) || PULL_REFSPEC_RE.test(text);
+}
+
+// Remove a trailing shell comment (# preceded by whitespace, outside
+// quotes) so a mention in a comment is not counted as a checkout.
+function stripShellComment(segment: string): string {
+  let quote: string | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i] as string;
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || /\s/.test(segment[i - 1] as string))) {
+      return segment.slice(0, i);
+    }
+  }
+  return segment;
+}
+
+// Strip wrappers that still leave the real command in command position:
+// subshell parens, then/do/else, !, env assignments, sudo/env/command/
+// time/xargs prefixes.
+function commandPosition(segment: string): string {
+  let s = segment.trim();
+  for (let i = 0; i < 8; i++) {
+    const before = s;
+    s = s.replace(/^[({!]\s*/, "");
+    s = s.replace(/^(?:then|do|else)\s+/, "");
+    s = s.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+/, "");
+    s = s.replace(/^(?:sudo|command|time)\s+(?:-\S+\s+)*/, "");
+    s = s.replace(/^env\s+(?:-\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/, "");
+    s = s.replace(/^xargs\s+(?:-[nPILsE]\s+\S+\s+|-\S+\s+)*/, "");
+    if (s === before) break;
+  }
+  return s;
+}
+
+function segmentChecksOutPrCode(segment: string, env: EnvMap): boolean {
+  const cleaned = stripShellComment(segment).trim();
+  if (!cleaned) return false;
+  // Command substitution executes even inside echo/assignments:
+  // echo $(gh pr checkout 1) really checks out. Single-quoted text
+  // does not execute, so drop it before looking for substitutions.
+  const noSingle = cleaned.replace(/'[^']*'/g, "''");
+  for (const m of noSingle.matchAll(/\$\(([^()]*)\)|`([^`]*)`/g)) {
+    const inner = m[1] ?? m[2] ?? "";
+    if (inner && shellChecksOutPrCode(inner, env)) return true;
+  }
+  const cmd = commandPosition(resolveEnvShell(cleaned, env));
+  // bash -c "..." / sh -c '...' / eval "...": check the nested script.
+  const nested = cmd.match(
+    /^(?:bash|sh|zsh|eval)\s+(?:-c\s+)?(?:"([^"]*)"|'([^']*)')/,
+  );
+  if (nested) {
+    const inner = nested[1] ?? nested[2] ?? "";
+    if (inner && shellChecksOutPrCode(inner, env)) return true;
+  }
+  // gh pr checkout always materializes PR code, whatever the argument.
+  if (/^gh\s+pr\s+checkout\b/.test(cmd)) return true;
+  const git = cmd.match(
+    /^git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+|--git-dir(?:=|\s+)\S+\s+|--work-tree(?:=|\s+)\S+\s+)*(fetch|checkout|switch|pull|merge|reset|cherry-pick)\b(.*)$/,
+  );
+  if (git && isPrCodeRef(git[2] ?? "")) return true;
+  return false;
+}
+
+// Does a run: script check out pull-request code in the shell?
+// Only commands in command position count: mentions inside echo,
+// printf, grep arguments or comments do not. Simple literal shell
+// assignments earlier in the same script (R=refs/pull/123/head) are
+// resolved for later $R uses; values computed at runtime are not.
+// Split a script into command segments on newline/;/&&/||/|, but not
+// on separators inside quotes (bash -c "a; b" stays one segment).
+function splitShellSegments(run: string): string[] {
+  const out: string[] = [];
+  let quote: string | null = null;
+  let cur = "";
+  for (let i = 0; i < run.length; i++) {
+    const ch = run[i] as string;
+    const next = run[i + 1] ?? "";
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+    } else if (ch === "#" && (cur === "" || /\s$/.test(cur))) {
+      // Comment runs to end of line; its quotes/separators are inert.
+      while (i < run.length && run[i] !== "\n") i++;
+      out.push(cur);
+      cur = "";
+    } else if (ch === "\n" || ch === ";") {
+      out.push(cur);
+      cur = "";
+    } else if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+      out.push(cur);
+      cur = "";
+      i++;
+    } else if (ch === "|") {
+      out.push(cur);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
+export function shellChecksOutPrCode(run: string, env: EnvMap): boolean {
+  const local = new Map(env);
+  const segments = splitShellSegments(run);
+  for (const segment of segments) {
+    if (segmentChecksOutPrCode(segment, local)) return true;
+    const assign = stripShellComment(segment)
+      .trim()
+      .match(
+        /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|'([^']*)'|(\S+))\s*$/,
+      );
+    if (assign) {
+      // Single-quoted values stay literal; double-quoted and bare
+      // values expand variables known so far, like the shell.
+      const value =
+        assign[3] ?? resolveEnvShell(assign[2] ?? assign[4] ?? "", local);
+      local.set(assign[1] as string, value);
+    }
+  }
+  return false;
+}
 
 export function secretNamesIn(text: string): string[] {
   const names = new Set<string>();
@@ -158,6 +358,7 @@ function analyzeJob(
   name: string,
   job: { [key: string]: YamlValue },
   workflowEnvSecrets: Map<string, string[]>,
+  workflowEnv: EnvMap,
 ): JobInfo {
   const steps = asArray(job["steps"]).map((s) => asRecord(s));
   const allStrings: string[] = [];
@@ -177,21 +378,31 @@ function analyzeJob(
   const runTexts: string[] = [];
   const signingSteps: string[] = [];
   let checkoutHead = false;
+  // Literal env values resolve for checkout detection, with the same
+  // per-variable override order as GitHub: step over job over workflow.
+  const jobEnv = mergeEnv(workflowEnv, envMapOf(job["env"]));
   for (const step of steps) {
     const uses = asString(step["uses"]);
     const run = asString(step["run"]);
     const stepName = asString(step["name"]) ?? uses ?? "run step";
+    const stepEnv = mergeEnv(jobEnv, envMapOf(step["env"]));
     if (uses) usesList.push(uses);
     if (run) runTexts.push(run);
     const hay = `${uses ?? ""}\n${run ?? ""}\n${stepName}`;
     if (SIGNING_RE.test(hay)) signingSteps.push(stepName);
     if (uses && uses.startsWith("actions/checkout")) {
       const withRec = asRecord(step["with"]);
-      const ref = asString(withRec["ref"]) ?? "";
-      const repository = asString(withRec["repository"]) ?? "";
-      if (HEAD_REF_RE.test(ref) || HEAD_REPO_RE.test(repository)) {
+      const ref = resolveEnv(asString(withRec["ref"]) ?? "", stepEnv);
+      const repository = resolveEnv(
+        asString(withRec["repository"]) ?? "",
+        stepEnv,
+      );
+      if (isPrCodeRef(ref) || HEAD_REPO_RE.test(repository)) {
         checkoutHead = true;
       }
+    }
+    if (run && shellChecksOutPrCode(run, stepEnv)) {
+      checkoutHead = true;
     }
   }
   const jobUses = asString(job["uses"]);
@@ -229,6 +440,7 @@ export function analyzeWorkflow(
     const names = secretNamesIn(strings.join("\n"));
     if (names.length > 0) workflowEnvSecrets.set(varName, names);
   }
+  const workflowEnv = envMapOf(doc["env"]);
   const jobs = asRecord(doc["jobs"]);
   const add = (
     rule: string,
@@ -243,7 +455,7 @@ export function analyzeWorkflow(
 
   for (const [jobName, jobValue] of Object.entries(jobs)) {
     const job = asRecord(jobValue);
-    const info = analyzeJob(jobName, job, workflowEnvSecrets);
+    const info = analyzeJob(jobName, job, workflowEnvSecrets, workflowEnv);
     const jobPerms = permissionsOf(job["permissions"]);
     const effectivePerms = jobPerms ?? topPerms;
     const touchesSecrets = info.secretNames.length > 0 || info.secretsInherit;
@@ -260,7 +472,7 @@ export function analyzeWorkflow(
         "SR001",
         "critical",
         jobName,
-        `untrusted trigger (${untrusted.join(", ")}) checks out pull request code (head or merge ref) - untrusted code runs with this job's token and secrets`,
+        `untrusted trigger (${untrusted.join(", ")}) checks out pull request code (head or merge ref, actions/checkout or shell) - untrusted code runs with this job's token and secrets`,
       );
     }
     if (untrusted.length > 0 && touchesSecrets) {

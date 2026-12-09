@@ -6,26 +6,6 @@ and CLI that maps trigger -> workflow/job -> permissions -> secret names
 
 ![signreach demo](demo/signreach-demo.gif)
 
-## Why
-
-On 2026-12-05 HashiCorp identified malicious activity in its CI systems.
-Bulletin HCSEC-2026-64 (published 2026-12-07, updated 2026-12-08) says
-HashiCorp had not identified evidence that published releases were
-compromised, and that its investigation into the Signore1 signing key
-found no evidence the key was compromised or exfiltrated; the overall
-investigation was still ongoing. Researchers at Aikido reported a
-sharper picture: two bot accounts pushed secret-stealing workflows into
-12 repositories, with credentials leaving CI in at least six of them.
-Those accounts differ, and this tool does not settle them (facts checked
-2026-12-09; run `signreach explain incident` for the sourced summary).
-
-The lesson that does not depend on the outcome: a signed release only
-helps if the signing path is clean. Most teams cannot answer, for their
-own repository, which triggers can reach which signing or distribution
-secrets, through which jobs, next to which unpinned third-party actions,
-with how much excess write permission. signreach answers that one
-question, offline, with secret NAMES only - never values.
-
 ## Use it as a GitHub Action
 
 ```yaml
@@ -79,7 +59,7 @@ third-party[some-vendor/sign-action@v2] -> signing[sign the artifact]
 
 | Rule | Severity | What it catches |
 | --- | --- | --- |
-| SR001 | critical | Untrusted trigger + checkout of PR code (head/merge ref) |
+| SR001 | critical | Untrusted trigger + checkout of PR code (head/merge ref, actions/checkout or shell in `run:`) |
 | SR002 | critical | Untrusted trigger + secrets referenced in the job |
 | SR003 | high | Excess write permissions next to secrets/signing |
 | SR004 | high | Third-party action not pinned to a full SHA next to secrets/signing |
@@ -94,6 +74,23 @@ found or none could be parsed - fail closed, never SAFE).
 
 Configuration in `signreach.json`: `ignoreRules` (rule ids to skip) and
 `allowUnpinned` (action prefixes you accept unpinned).
+
+## Why
+
+On 2026-12-05 HashiCorp identified malicious activity in its CI
+systems. Bulletin HCSEC-2026-64 (published 2026-12-07, updated
+2026-12-08) said it had not identified evidence that published
+releases or the Signore1 signing key were compromised, with the
+investigation still ongoing. Researchers at Aikido reported a sharper
+picture: two bot accounts pushed secret-stealing workflows into 12
+repositories, with credentials leaving CI in at least six. The
+accounts differ and this tool does not settle them (facts checked
+2026-12-09; `signreach explain incident` has the sourced summary).
+
+Either way, a signed release only helps if the signing path is clean.
+signreach answers, offline and with secret NAMES only, which triggers
+can reach which signing secrets, through which jobs, next to which
+unpinned third-party actions and excess write permissions.
 
 ## Where rivals beat us
 
@@ -148,17 +145,27 @@ Run it next to zizmor, not instead of it.
   `all-secrets`). Secret references hidden inside composite actions or
   reusable workflows in other repositories are not seen, because those
   internals are not fetched (see above).
-- Checkout detection (SR001) reads the `ref:` and `repository:` inputs
-  of `actions/checkout` steps. It covers the PR head (`head.sha`,
-  `head.ref`, `github.head_ref`, `workflow_run` head), the PR merge
-  commit (`refs/pull/<n>/merge`, `merge_commit_sha`), the
-  `refs/pull/<n>/head` form (literal or expression-built), and
-  checking out the PR head repository. It does not follow indirection
-  through `env:`, `matrix:`, or reusable-workflow `inputs:`, and it
-  does not analyze shell checkouts inside `run:` steps (for example
-  `git fetch` / `git checkout` of a PR ref, or `gh pr checkout`).
-  Workflow-level `env:` secrets are inherited per variable: a job that
-  overrides the same variable no longer inherits that secret.
+- Checkout detection (SR001) covers `actions/checkout` `ref:` and
+  `repository:` inputs (PR head, the merge commit,
+  `refs/pull/<n>/head|merge` literal or expression-built, and the PR
+  head repository) and shell checkouts in `run:` steps: `gh pr
+  checkout`, and `git fetch` / `checkout` / `switch` / `pull` /
+  `merge` / `reset` / `cherry-pick` naming a PR head or merge ref
+  (including `pull/<n>/head` refspecs), `head.sha` or
+  `merge_commit_sha`. Only commands in command position count;
+  mentions in `echo`/`printf` output, comments, or another tool's
+  arguments do not. Literal `env:` values at workflow, job and step
+  level are resolved into checkout refs and shell commands
+  (`${{ env.X }}`, `$X`, `${X}`), including simple literal shell
+  assignments earlier in the same `run:` script, with step over job
+  over workflow override order. It does not follow `matrix:` or
+  reusable-workflow `inputs:` indirection, env values written at
+  runtime (`$GITHUB_ENV`, command substitution, files), checkout
+  logic in scripts or Makefiles the workflow invokes, other tools
+  (for example `hub`, or `git clone` of a fork), or a command name
+  built from a variable or alias. Workflow-level `env:` secrets are
+  inherited per variable: a job that overrides the same variable no
+  longer inherits that secret.
 
 ## Roadmap
 
