@@ -153,11 +153,17 @@ function isPrCodeRef(text: string): boolean {
 
 // Remove a trailing shell comment (# preceded by whitespace, outside
 // quotes) so a mention in a comment is not counted as a checkout.
+// Backslash escapes the next character outside single quotes, so an
+// escaped quote does not open a quoted span and \# is not a comment.
 function stripShellComment(segment: string): string {
   let quote: string | null = null;
   for (let i = 0; i < segment.length; i++) {
     const ch = segment[i] as string;
-    if (quote) {
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+    } else if (ch === "\\") {
+      i++;
+    } else if (quote) {
       if (ch === quote) quote = null;
     } else if (ch === "'" || ch === '"') {
       quote = ch;
@@ -168,22 +174,137 @@ function stripShellComment(segment: string): string {
   return segment;
 }
 
+// Join backslash-newline line continuations the way the shell does,
+// before any segment splitting: the pair is removed outside quotes
+// and inside double quotes, but stays literal inside single quotes
+// and does not extend a comment onto the next line. An escaped
+// backslash (\\ at end of line) is not a continuation. Spaces after
+// the newline are preserved, so an indented continuation line keeps
+// its separating whitespace.
+export function joinLineContinuations(run: string): string {
+  let out = "";
+  let quote: string | null = null;
+  let comment = false;
+  for (let i = 0; i < run.length; i++) {
+    const ch = run[i] as string;
+    const next = run[i + 1] ?? "";
+    if (comment) {
+      out += ch;
+      if (ch === "\n") comment = false;
+    } else if (quote === "'") {
+      out += ch;
+      if (ch === "'") quote = null;
+    } else if (ch === "\\") {
+      if (next === "\n") {
+        i++;
+      } else if (next === "\r" && run[i + 2] === "\n") {
+        i += 2;
+      } else if (next) {
+        out += ch + next;
+        i++;
+      } else {
+        out += ch;
+      }
+    } else if (quote) {
+      out += ch;
+      if (ch === quote) quote = null;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+    } else if (
+      ch === "#" &&
+      (out === "" || /[\s;|&()]/.test(out[out.length - 1] as string))
+    ) {
+      comment = true;
+      out += ch;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 // Strip wrappers that still leave the real command in command position:
-// subshell parens, then/do/else, !, env assignments, sudo/env/command/
-// time/xargs prefixes.
+// subshell parens, if/then/do/else/while/until, !, leading redirections,
+// env assignments, sudo/env/command/time/xargs/exec and similar prefixes.
+const ASSIGN_TOKEN = String.raw`[A-Za-z_][A-Za-z0-9_]*\+?=(?:[^\s'"]+|"[^"]*"|'[^']*')*`;
 function commandPosition(segment: string): string {
   let s = segment.trim();
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 12; i++) {
     const before = s;
     s = s.replace(/^[({!]\s*/, "");
-    s = s.replace(/^(?:then|do|else)\s+/, "");
-    s = s.replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+/, "");
-    s = s.replace(/^(?:sudo|command|time)\s+(?:-\S+\s+)*/, "");
-    s = s.replace(/^env\s+(?:-\S+\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/, "");
+    s = s.replace(/^(?:then|do|else|if|elif|while|until)\s+/, "");
+    s = s.replace(/^(?:\d*(?:>>?|<<?<?)|&>>?)\s*\S+\s+/, "");
+    s = s.replace(new RegExp(`^${ASSIGN_TOKEN}\\s+`), "");
+    s = s.replace(
+      /^sudo\s+(?:-(?:u|g|h|p|C|T|D|R)\s+\S+\s+|-\S+\s+|--\s+)*/,
+      "",
+    );
+    s = s.replace(/^(?:command|time)\s+(?:-\S+\s+|--\s+)*/, "");
+    s = s.replace(
+      /^env\s+(?:-(?:u|C)\s+\S+\s+|-\S+\s+|--\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/,
+      "",
+    );
     s = s.replace(/^xargs\s+(?:-[nPILsE]\s+\S+\s+|-\S+\s+)*/, "");
+    s = s.replace(/^exec\s+(?:-a\s+\S+\s+|-\S+\s+|--\s+)*/, "");
+    s = s.replace(/^(?:nohup|nice|stdbuf)\s+(?:-\S+\s+|--\s+)*/, "");
+    s = s.replace(
+      /^timeout\s+(?:-(?:k|s)\s+\S+\s+|-\S+\s+|--\s+)*[0-9][0-9.]*[smhd]?\s+/,
+      "",
+    );
     if (s === before) break;
   }
   return s;
+}
+
+// Dequote a leading shell word ('gh', "git", g\h, $'gh', /usr/bin/git)
+// so quoted, escaped and absolute-path command names still match.
+// Only a word that dequotes to a single bare token is rewritten; a
+// quoted phrase with spaces stays untouched.
+function dequoteWord(word: string): string | null {
+  let out = "";
+  for (let i = 0; i < word.length; i++) {
+    const ch = word[i] as string;
+    if (ch === "\\" && i + 1 < word.length) {
+      out += word[i + 1];
+      i++;
+    } else if (ch === "'" || ch === '"') {
+      const end = word.indexOf(ch, i + 1);
+      if (end < 0) return null;
+      out += word.slice(i + 1, end);
+      i = end;
+    } else if (ch === "$" && (word[i + 1] === "'" || word[i + 1] === '"')) {
+      // ANSI-C / locale quoting prefix: $'gh' is the word gh.
+      continue;
+    } else {
+      out += ch;
+    }
+  }
+  if (!out || /\s/.test(out)) return null;
+  return out;
+}
+
+// Normalize the first few words of a command (command + subcommands)
+// through dequoteWord, keeping the remainder byte-identical.
+function normalizeLeadingWords(cmd: string): string {
+  let rest = cmd;
+  const words: string[] = [];
+  for (let n = 0; n < 3; n++) {
+    const m = rest.match(/^(?:[^\s'"]+|"[^"]*"|'[^']*')+/);
+    if (!m) break;
+    const raw = m[0];
+    let word = dequoteWord(raw) ?? raw;
+    if (n === 0 && word.startsWith("/") && word.includes("/", 1)) {
+      word = word.slice(word.lastIndexOf("/") + 1);
+    }
+    words.push(word);
+    rest = rest.slice(raw.length);
+    const sep = rest.match(/^\s+/);
+    if (!sep) break;
+    rest = rest.slice(sep[0].length);
+    if (!rest) break;
+  }
+  return words.length ? words.join(" ") + (rest ? ` ${rest}` : "") : cmd;
 }
 
 function segmentChecksOutPrCode(segment: string, env: EnvMap): boolean {
@@ -197,19 +318,33 @@ function segmentChecksOutPrCode(segment: string, env: EnvMap): boolean {
     const inner = m[1] ?? m[2] ?? "";
     if (inner && shellChecksOutPrCode(inner, env)) return true;
   }
-  const cmd = commandPosition(resolveEnvShell(cleaned, env));
-  // bash -c "..." / sh -c '...' / eval "...": check the nested script.
+  const cmd = normalizeLeadingWords(
+    commandPosition(resolveEnvShell(cleaned, env)),
+  );
+  // bash -c "..." / sh -c '...' / bash <<< "..." / eval "..." and the
+  // unquoted eval form: check the nested script.
   const nested = cmd.match(
-    /^(?:bash|sh|zsh|eval)\s+(?:-c\s+)?(?:"([^"]*)"|'([^']*)')/,
+    /^(?:bash|sh|zsh)\s+(?:(?:-\w+\s+)*-\w*c\w*\s+(?:-\w+\s+)*|(?:-\w+\s+)*<<<\s*)(?:"([^"]*)"|'([^']*)')/,
   );
   if (nested) {
     const inner = nested[1] ?? nested[2] ?? "";
     if (inner && shellChecksOutPrCode(inner, env)) return true;
   }
+  const evalArg = cmd.match(/^eval\s+(?:"([^"]*)"|'([^']*)'|(.+))$/);
+  if (evalArg) {
+    const inner = evalArg[1] ?? evalArg[2] ?? evalArg[3] ?? "";
+    if (inner && shellChecksOutPrCode(inner, env)) return true;
+  }
   // gh pr checkout always materializes PR code, whatever the argument.
-  if (/^gh\s+pr\s+checkout\b/.test(cmd)) return true;
+  if (
+    /^gh\s+(?:--repo(?:=|\s+)\S+\s+|-R\s+\S+\s+|--hostname(?:=|\s+)\S+\s+)*pr\s+checkout\b/.test(
+      cmd,
+    )
+  ) {
+    return true;
+  }
   const git = cmd.match(
-    /^git\s+(?:-C\s+\S+\s+|-c\s+\S+\s+|--git-dir(?:=|\s+)\S+\s+|--work-tree(?:=|\s+)\S+\s+)*(fetch|checkout|switch|pull|merge|reset|cherry-pick)\b(.*)$/,
+    /^git\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path|--config-env)(?:=|\s+)\S+\s+|--[a-z][a-z-]*\s+|-[a-zA-Z]\s+)*(fetch|checkout|switch|pull|merge|reset|cherry-pick)\b(.*)$/,
   );
   if (git && isPrCodeRef(git[2] ?? "")) return true;
   return false;
@@ -229,7 +364,15 @@ function splitShellSegments(run: string): string[] {
   for (let i = 0; i < run.length; i++) {
     const ch = run[i] as string;
     const next = run[i + 1] ?? "";
-    if (quote) {
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+    } else if (ch === "\\" && next) {
+      // Escaped character is literal: \; does not separate commands
+      // and \' does not open a quoted span.
+      cur += ch + next;
+      i++;
+    } else if (quote) {
       cur += ch;
       if (ch === quote) quote = null;
     } else if (ch === "'" || ch === '"') {
@@ -258,22 +401,76 @@ function splitShellSegments(run: string): string[] {
   return out;
 }
 
+// Parse a pure assignment segment: one or more NAME=value / NAME+=value
+// pairs, optionally after export/declare/readonly/typeset/local (with
+// flags). Values may concatenate bare, single-quoted and double-quoted
+// spans (R=refs/pull/123/"head"). Returns null when the segment is not
+// only assignments. Single-quoted spans stay literal; double-quoted
+// and bare spans expand variables known so far, like the shell.
+function parseAssignments(
+  segment: string,
+  env: EnvMap,
+): { name: string; value: string; append: boolean }[] | null {
+  let s = stripShellComment(segment).trim();
+  const keyword = s.match(
+    /^(?:export|declare|readonly|typeset|local)(?:\s+-\w+)*\s+/,
+  );
+  if (keyword) s = s.slice(keyword[0].length);
+  const out: { name: string; value: string; append: boolean }[] = [];
+  while (s) {
+    const head = s.match(/^([A-Za-z_][A-Za-z0-9_]*)(\+?)=/);
+    if (!head) return null;
+    s = s.slice(head[0].length);
+    let value = "";
+    while (s && !/\s/.test(s[0] as string)) {
+      const ch = s[0] as string;
+      if (ch === "'" || ch === '"') {
+        const end = s.indexOf(ch, 1);
+        if (end < 0) return null;
+        const span = s.slice(1, end);
+        value +=
+          ch === "'"
+            ? span
+            : resolveEnvShell(span.replace(/\\\$/g, "\u0000"), env)
+                .split("\u0000")
+                .join("$");
+        s = s.slice(end + 1);
+      } else {
+        const bare = s.match(/^(?:\\.|[^\s'"])+/);
+        if (!bare) return null;
+        value += resolveEnvShell(bare[0].replace(/\\\$/g, "\u0000"), env)
+          .replace(/\\(.)/g, "$1")
+          .split("\u0000")
+          .join("$");
+        s = s.slice(bare[0].length);
+      }
+    }
+    out.push({
+      name: head[1] as string,
+      value,
+      append: head[2] === "+",
+    });
+    s = s.trimStart();
+  }
+  return out.length ? out : null;
+}
+
 export function shellChecksOutPrCode(run: string, env: EnvMap): boolean {
   const local = new Map(env);
-  const segments = splitShellSegments(run);
+  // Line continuations join first, quote-aware, so a checkout split
+  // across lines (git fetch origin \ <newline> refs/pull/123/head, or
+  // an assignment split mid-value) is one command again.
+  const segments = splitShellSegments(joinLineContinuations(run));
   for (const segment of segments) {
     if (segmentChecksOutPrCode(segment, local)) return true;
-    const assign = stripShellComment(segment)
-      .trim()
-      .match(
-        /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(?:"([^"]*)"|'([^']*)'|(\S+))\s*$/,
-      );
-    if (assign) {
-      // Single-quoted values stay literal; double-quoted and bare
-      // values expand variables known so far, like the shell.
-      const value =
-        assign[3] ?? resolveEnvShell(assign[2] ?? assign[4] ?? "", local);
-      local.set(assign[1] as string, value);
+    const assigns = parseAssignments(segment, local);
+    if (assigns) {
+      for (const a of assigns) {
+        local.set(
+          a.name,
+          a.append ? (local.get(a.name) ?? "") + a.value : a.value,
+        );
+      }
     }
   }
   return false;

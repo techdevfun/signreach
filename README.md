@@ -152,18 +152,27 @@ Run it next to zizmor, not instead of it.
   checkout`, and `git fetch` / `checkout` / `switch` / `pull` /
   `merge` / `reset` / `cherry-pick` naming a PR head or merge ref
   (including `pull/<n>/head` refspecs), `head.sha` or
-  `merge_commit_sha`. Only commands in command position count;
-  mentions in `echo`/`printf` output, comments, or another tool's
-  arguments do not. Literal `env:` values at workflow, job and step
-  level are resolved into checkout refs and shell commands
-  (`${{ env.X }}`, `$X`, `${X}`), including simple literal shell
-  assignments earlier in the same `run:` script, with step over job
-  over workflow override order. It does not follow `matrix:` or
-  reusable-workflow `inputs:` indirection, env values written at
-  runtime (`$GITHUB_ENV`, command substitution, files), checkout
-  logic in scripts or Makefiles the workflow invokes, other tools
-  (for example `hub`, or `git clone` of a fork), or a command name
-  built from a variable or alias. Workflow-level `env:` secrets are
+  `merge_commit_sha`. Backslash-newline line continuations are joined
+  quote-aware before scanning (including a continuation inside an
+  assignment value), and tabs, repeated spaces, quoted refs and
+  quoted, escaped or absolute-path command names are normalized.
+  Only commands in command position count; mentions in
+  `echo`/`printf` output, comments, or another tool's arguments do
+  not. Heredoc bodies are scanned as shell lines regardless of the
+  receiving command, so a heredoc that only prints a checkout
+  command can false-positive; a checkout fed to a shell that way is
+  caught. Literal `env:` values at workflow, job and step level are
+  resolved into checkout refs and shell commands (`${{ env.X }}`,
+  `$X`, `${X}`), including simple literal shell assignments earlier
+  in the same `run:` script, with step over job over workflow
+  override order. It does not follow `matrix:` or reusable-workflow
+  `inputs:` indirection, env values written at runtime
+  (`$GITHUB_ENV`, command substitution, files), checkout logic in
+  scripts or Makefiles the workflow invokes, other tools (for
+  example `hub`, or `git clone` of a fork), a command name built
+  from a variable or alias, or a checkout command constructed at
+  runtime (for example printed or decoded and piped into a shell).
+  Workflow-level `env:` secrets are
   inherited per variable: a job that overrides the same variable no
   longer inherits that secret.
 

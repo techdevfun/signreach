@@ -768,3 +768,182 @@ test("known limit: matrix indirection for checkout ref not resolved", () => {
   );
   assert.ok(!rules(r).includes("SR001"));
 });
+test("SR001: line continuation in git fetch", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          git fetch origin \\",
+    "          refs/pull/123/head",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: line continuation in gh pr checkout", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          gh pr \\",
+    "          checkout 123",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: line continuation after git", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          git \\",
+    "          checkout refs/pull/123/head",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: line continuation inside shell assignment value", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          R=refs/pull/123/\\",
+    "          head",
+    "          git checkout $R",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: line continuation inside double-quoted assignment", () => {
+  const r = prtRun([
+    "      - run: |",
+    '          R="refs/pull/123/\\',
+    '          head"',
+    "          git checkout $R",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("no SR001: echo mention split by line continuation", () => {
+  const r = prtRun([
+    "      - run: |",
+    '          echo "gh pr \\',
+    '          checkout 123"',
+    "          echo gh pr \\",
+    "          checkout 123",
+    "          git checkout main",
+  ]);
+  assert.ok(!rules(r).includes("SR001"));
+});
+
+test("no SR001: single-quoted continuation stays literal", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          R='refs/pull/123/\\",
+    "          head'",
+    "          git checkout $R",
+  ]);
+  assert.ok(!rules(r).includes("SR001"));
+});
+
+test("SR001: comment backslash does not hide the next line", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          git checkout main # note \\",
+    "          gh pr checkout 123",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: escaped backslash is not a line continuation", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          echo foo\\\\",
+    "          gh pr checkout 123",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("SR001: tabs, repeated spaces and quoted PR ref", () => {
+  const a = prtRun([
+    "      - run: |",
+    "          git\tfetch\torigin\trefs/pull/123/head",
+  ]);
+  assert.ok(rules(a).includes("SR001"));
+  const b = prtRun(['      - run: git    checkout    "refs/pull/123/head"']);
+  assert.ok(rules(b).includes("SR001"));
+  const c = prtRun(["      - run: git checkout 'refs/pull/123/head'"]);
+  assert.ok(rules(c).includes("SR001"));
+});
+
+test("SR001: quoted, escaped and absolute-path command names", () => {
+  for (const line of [
+    "          'gh' pr checkout 123",
+    '          "git" fetch origin refs/pull/123/head',
+    "          g\\h pr checkout 123",
+    "          /usr/bin/gh pr checkout 123",
+    "          gh 'pr' 'checkout' 123",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+});
+
+test("SR001: checkout after if, exec, sudo -u and redirection", () => {
+  for (const line of [
+    "          if gh pr checkout 123; then echo ok; fi",
+    "          exec gh pr checkout 123",
+    "          sudo -u runner gh pr checkout 123",
+    "          >/tmp/log gh pr checkout 123",
+    "          timeout 10 gh pr checkout 123",
+  ]) {
+    const r = prtRun(["      - run: |", line]);
+    assert.ok(rules(r).includes("SR001"), line);
+  }
+});
+
+test("SR001: git and gh global flags before the subcommand", () => {
+  const a = prtRun([
+    "      - run: git --no-pager fetch origin refs/pull/123/head",
+  ]);
+  assert.ok(rules(a).includes("SR001"));
+  const b = prtRun(["      - run: gh --repo o/r pr checkout 123"]);
+  assert.ok(rules(b).includes("SR001"));
+});
+
+test("SR001: multi, concatenated, appended and declared assignments", () => {
+  for (const lines of [
+    ["          R=refs/pull/123/head S=x", "          git checkout $R"],
+    ['          R=refs/pull/123/"head"', "          git checkout $R"],
+    [
+      "          R=refs/pull/123/",
+      "          R+=head",
+      "          git checkout $R",
+    ],
+    ["          declare R=refs/pull/123/head", "          git checkout $R"],
+  ]) {
+    const r = prtRun(["      - run: |", ...lines]);
+    assert.ok(rules(r).includes("SR001"), lines.join(" / "));
+  }
+});
+
+test("SR001: checkout via here-string and unquoted eval", () => {
+  const a = prtRun(['      - run: bash <<< "gh pr checkout 123"']);
+  assert.ok(rules(a).includes("SR001"));
+  const b = prtRun(["      - run: eval gh pr checkout 123"]);
+  assert.ok(rules(b).includes("SR001"));
+});
+
+test("SR001: checkout in a heredoc fed to bash", () => {
+  const r = prtRun([
+    "      - run: |",
+    "          bash <<'EOF'",
+    "          gh pr checkout 123",
+    "          EOF",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
+
+test("known limit: heredoc body scanned regardless of recipient", () => {
+  // Declared in the README honest limits: heredoc bodies are scanned
+  // as shell lines, so a heredoc that only prints a checkout command
+  // still flags. Fail towards flagging, never towards SAFE.
+  const r = prtRun([
+    "      - run: |",
+    "          cat <<'EOF'",
+    "          gh pr checkout 123",
+    "          EOF",
+  ]);
+  assert.ok(rules(r).includes("SR001"));
+});
